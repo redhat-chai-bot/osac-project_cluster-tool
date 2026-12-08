@@ -763,6 +763,7 @@ class TestTemplates(unittest.TestCase):
         self.assertIn("/path/disk-1.qcow2", xml)
         self.assertIn("sda", xml)
         self.assertIn("sdb", xml)
+        self.assertFalse(ct.ET.fromstring(xml).findall("./devices/disk/serial"))
         self.assertIn("33554432", xml)
         self.assertIn("8</vcpu>", xml)
 
@@ -982,6 +983,73 @@ class TestTransactionalBoot(unittest.TestCase):
                                 "virsh net-destroy", "virsh net-undefine",
                                 "virsh destroy ", "virsh undefine "]
         )]
+
+    def test_lvms_serial_is_written_only_on_explicit_overlay(self):
+        state = self.mock_env.get_saved_state()
+        state["flavors"]["default"]["disks"] = ["disk-0.qcow2", "disk-1.qcow2", "disk-2.qcow2"]
+        self.mock_env.setup(state)
+        args = self._boot_args()
+        args.lvms_data_disk = "disk-2.qcow2"
+        ssh = self._make_ssh_mock("virsh define /tmp/vm-")
+
+        def run(cmd, check=True):
+            if isinstance(cmd, list) and cmd[0] == "test":
+                return subprocess.CompletedProcess(cmd, 1 if "-ef" in cmd else 0)
+            return ssh(_command_text(cmd), check=check)
+
+        with patch.object(ct.env, "run", side_effect=self.mock_env.wrap_run_positional(run)), \
+             patch.object(ct.env, "write_file") as write_file:
+            with self.assertRaisesRegex(SystemExit, "Simulated: virsh define"):
+                ct.cmd_boot(args)
+
+        xml = next(content for (path, content), _ in write_file.call_args_list
+                   if path == "/tmp/vm-aabbccdd.xml")
+        domain = ct.ET.fromstring(xml)
+        disks = {
+            Path(disk.find("source").get("file")).name: disk.findtext("serial")
+            for disk in domain.findall("./devices/disk")
+        }
+        self.assertEqual(disks, {
+            "aabbccdd-disk-0.qcow2": None,
+            "aabbccdd-disk-1.qcow2": None,
+            "aabbccdd-disk-2.qcow2": "osac-lvms-data",
+        })
+        self.assertEqual(domain.find("./os/boot").get("dev"), "hd")
+
+    def test_invalid_lvms_selection_aborts_before_reserving_clone(self):
+        cases = [
+            ("disk-0.qcow2", ["disk-0.qcow2", "disk-1.qcow2"]),
+            ("disk-2.qcow2", ["disk-0.qcow2", "disk-1.qcow2"]),
+            ("disk-1.qcow2", ["disk-0.qcow2", "disk-1.qcow2", "disk-1.qcow2"]),
+            ("disk-2.qcow2", ["disk-1.qcow2", "disk-2.qcow2"]),
+            ("../disk-1.qcow2", ["disk-0.qcow2", "../disk-1.qcow2"]),
+        ]
+        for selection, disks in cases:
+            with self.subTest(selection=selection, disks=disks):
+                state = self.mock_env.get_saved_state()
+                state["flavors"]["default"]["disks"] = disks
+                self.mock_env.setup(state)
+                args = self._boot_args()
+                args.lvms_data_disk = selection
+                with patch.object(ct.env, "run", side_effect=self.mock_env.mock_run), \
+                     self.assertRaisesRegex(SystemExit, "distinct non-boot disk"):
+                    ct.cmd_boot(args)
+                self.assertEqual(self.mock_env.get_saved_state()["clones"], {})
+
+    def test_lvms_backing_must_exist_and_differ_from_boot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            boot, data = (Path(directory) / name for name in ["disk-0.qcow2", "disk-1.qcow2"])
+            disks = [boot.name, data.name]
+            boot.touch()
+            with patch.object(ct, "env", ct.ExecutionEnv(host="local", host_ip="")):
+                with self.assertRaisesRegex(SystemExit, "requires a file-backed flavor disk"):
+                    ct.validate_lvms_data_disk(data.name, disks, directory)
+                data.symlink_to(boot)
+                with self.assertRaisesRegex(SystemExit, "backing file distinct"):
+                    ct.validate_lvms_data_disk(data.name, disks, directory)
+                data.unlink()
+                data.touch()
+                ct.validate_lvms_data_disk(data.name, disks, directory)
 
     @patch("time.sleep")
     @patch.object(ct.ExecutionEnv, "write_file")

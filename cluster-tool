@@ -6802,7 +6802,7 @@ def gen_compact_network_xml(clone_id, subnet, nodes):
 
 
 def _gen_domain_xml(name, overlay_disks, disk_bus, interfaces,
-                    memory_kib, vcpus, machine_type, emulator):
+                    memory_kib, vcpus, machine_type, emulator, lvms_overlay=None):
     """Render the VM shape shared by single-node and compact clones."""
     if isinstance(overlay_disks, str):
         overlay_disks = [overlay_disks]
@@ -6810,11 +6810,12 @@ def _gen_domain_xml(name, overlay_disks, disk_bus, interfaces,
     disk_xml = ""
     for index, overlay in enumerate(overlay_disks):
         device = f"{device_prefix}{chr(97 + index)}"
+        serial_xml = "\n              <serial>osac-lvms-data</serial>" if overlay == lvms_overlay else ""
         disk_xml += (
             f"\n            <disk type='file' device='disk'>"
             f"\n              <driver name='qemu' type='qcow2'/>"
             f"\n              <source file='{overlay}'/>"
-            f"\n              <target dev='{device}' bus='{disk_bus}'/>"
+            f"\n              <target dev='{device}' bus='{disk_bus}'/>{serial_xml}"
             f"\n            </disk>")
     interface_xml = ""
     for mac, network in interfaces:
@@ -6862,14 +6863,15 @@ def gen_compact_vm_xml(clone_id, node, overlay_disks,
 
 def gen_vm_xml(clone_id, overlay_disks, mac_primary, mac_secondary,
                memory_kib=67108864, vcpus=16,
-               machine_type=DEFAULT_VM_MACHINE_TYPE, emulator=DEFAULT_VM_EMULATOR):
+               machine_type=DEFAULT_VM_MACHINE_TYPE, emulator=DEFAULT_VM_EMULATOR,
+               lvms_overlay=None):
     return _gen_domain_xml(
         f"test-infra-cluster-{clone_id}-master-0", overlay_disks, "scsi",
         [
             (mac_primary, f"test-infra-net-{clone_id}"),
             (mac_secondary, f"test-infra-secondary-network-{clone_id}"),
         ],
-        memory_kib, vcpus, machine_type, emulator,
+        memory_kib, vcpus, machine_type, emulator, lvms_overlay=lvms_overlay,
     )
 
 
@@ -7274,6 +7276,30 @@ def cmd_snapshot(args):
     print(f"\nFlavor '{flavor_name}' created at {fdir}")
 
 
+def validate_lvms_data_disk(disk_name, disk_names, flavor_path):
+    """Require an explicitly identified non-boot disk from a SNO flavor."""
+    # SNO snapshot names the boot/RHCOS image disk-0.qcow2. The caller
+    # supplies the role of another image by its flavor filename.
+    if (
+        not isinstance(disk_names, list)
+        or not disk_names
+        or disk_names[0] != "disk-0.qcow2"
+        or any(not isinstance(name, str) or not re.fullmatch(r"disk-(0|[1-9][0-9]*)\.qcow2", name)
+               for name in disk_names)
+        or len(set(disk_names)) != len(disk_names)
+        or disk_name not in disk_names[1:]
+    ):
+        sys.exit("--lvms-data-disk must name a distinct non-boot disk in the SNO flavor")
+
+    boot = f"{flavor_path}/{disk_names[0]}"
+    data = f"{flavor_path}/{disk_name}"
+    for backing in (boot, data):
+        if env.run(["test", "-f", backing], check=False).returncode != 0:
+            sys.exit(f"--lvms-data-disk requires a file-backed flavor disk: {backing}")
+    if env.run(["test", boot, "-ef", data], check=False).returncode != 1:
+        sys.exit("--lvms-data-disk must have a backing file distinct from the boot disk")
+
+
 def cmd_boot(args):
     with locked_state() as state:
         flavors = state["flavors"]
@@ -7306,6 +7332,9 @@ def cmd_boot(args):
         disk_names = flavor["disks"]
         fdir = flavor_dir(flavor_name)
         crypto = flavor_crypto_dir(flavor_name)
+        lvms_data_disk = getattr(args, "lvms_data_disk", None)
+        if lvms_data_disk is not None:
+            validate_lvms_data_disk(lvms_data_disk, disk_names, fdir)
 
         clone_id = args.name or generate_clone_id()
         if clone_id in state["clones"]:
@@ -7337,12 +7366,15 @@ def cmd_boot(args):
     try:
         print_step(1, total, f"Creating {len(disk_names)} disk overlay(s)")
         overlays = []
+        lvms_overlay = None
         for disk_name in disk_names:
             overlay = f"{REMOTE_OVERLAYS}/{clone_id}-{disk_name}"
             env.run(f"qemu-img create -f qcow2 -b {fdir}/{disk_name} -F qcow2 {overlay}")
             env.run(f"chown qemu:qemu {overlay}")
             cleanup.append(("rm", overlay))
             overlays.append(overlay)
+            if disk_name == lvms_data_disk:
+                lvms_overlay = overlay
         print_step(1, total, f"Creating {len(disk_names)} disk overlay(s)", "done")
 
         print_step(2, total, f"Creating network 192.168.{subnet}.0/24")
@@ -7364,6 +7396,7 @@ def cmd_boot(args):
             clone_id, overlays, mac1, mac2,
             memory_kib=memory_kib, vcpus=vcpus,
             machine_type=vm_machine_type, emulator=vm_emulator,
+            lvms_overlay=lvms_overlay,
         )
         env.write_file(f"/tmp/vm-{clone_id}.xml", vm_xml)
         env.run(f"virsh define /tmp/vm-{clone_id}.xml")
@@ -8224,6 +8257,8 @@ def main():
     boot_p.add_argument("--pull-secret", required=True, help="Path to pull-secret.json to inject after cluster boots")
     boot_p.add_argument("--vcpus", type=int, default=None, help="Override vCPU count from flavor (integer)")
     boot_p.add_argument("--memory-kib", type=int, default=None, help="Override memory from flavor, in KiB (integer)")
+    boot_p.add_argument("--lvms-data-disk", metavar="FILENAME",
+                        help="Give this dedicated non-boot SNO flavor disk the serial osac-lvms-data")
 
     list_p = sub.add_parser("list", help="Show running clones")
 

@@ -250,7 +250,7 @@ For CI, use `local` as the host when running directly on the baremetal machine:
 | `servers` | List all connected servers with default marker. |
 | `use NAME` | Set the default server. |
 | `snapshot --name NAME --source ID [--disk-size TARGET=SIZE ...]` | Create a snapshot flavor from a running cluster. Optionally grow selected captured disks and the first disk's RHCOS root filesystem. The private key is stored in the flavor's `crypto/` dir and travels with push/pull. |
-| `boot --flavor NAME --pull-secret FILE [--name ID] [--server S]` | Boot a fresh SNO clone. Creates overlays, networks, runs recert, waits for operators, and injects the required pull secret. If `--name` is omitted, a random 8-character hex ID is generated. |
+| `boot --flavor NAME --pull-secret FILE [--name ID] [--server S] [--lvms-data-disk FILENAME]` | Boot a fresh SNO clone. Creates overlays, networks, runs recert, waits for operators, and injects the required pull secret. If `--name` is omitted, a random 8-character hex ID is generated. |
 | `list [--server S]` | Show running clones. |
 | `flavors [--delete NAME] [--server S]` | List or delete flavors. |
 | `verify ID [--server S]` | Deploys a test pod that checks cluster DNS, external DNS resolution, and API access via service account. Reports PASS/FAIL per check. |
@@ -261,6 +261,11 @@ For CI, use `local` as the host when running directly on the baremetal machine:
 | `compact-heal --source SOURCE --host HOST --clone-id ID --subnet N [--network NETWORK] [--ingress-cn CN]` | Print the proposed compact-clone heal plan. It does not change the source or apply the plan. |
 | `compact-clone --source SOURCE --host HOST --clone-id ID --subnet N [--network NETWORK] [--identity KEY] [--memory-kib N] [--vcpus N] [--resume STAGE]` | Create a clone directly from a live three-master source, restore etcd, run Recert, and heal the clone. |
 | `compact-boot --flavor FLAVOR --name ID --host HOST [--subnet N] [--identity KEY] [--pull-secret FILE] [--memory-kib N] [--vcpus N] [--resume STAGE]` | Boot and heal a pulled three-master compact flavor. If omitted, the subnet is allocated automatically. |
+
+For a SNO flavor with a known dedicated LVMS image, pass its exact flavor
+filename to `boot --lvms-data-disk`. The selected overlay gets the SCSI serial
+`osac-lvms-data`. The boot image `disk-0.qcow2` cannot be selected. Omit the
+option to keep the default disk XML.
 
 ### Compact three-master workflow
 
